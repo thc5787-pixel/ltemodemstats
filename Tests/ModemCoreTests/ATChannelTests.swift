@@ -170,3 +170,46 @@ import Testing
     #expect(ATChannel.resultPrefix(of: "AT+QENG=\"servingcell\"") == "+QENG")
     #expect(ATChannel.resultPrefix(of: "ATI") == nil)
 }
+
+@Test func resyncWaitsForTheOriginalProbeAcrossRetries() throws {
+    let (channel, transport) = makeChannel([
+        "AT+QENG?": [],
+        "AT+CMEE?": ["\r\n+CMEE: 1\r\n"],
+        "AT+QTEMP": ["\r\n+QTEMP: 50,45,45\r\n\r\nOK\r\n"],
+    ])
+    #expect(throws: ATError.timeout(command: "AT+QENG?")) {
+        try channel.execute("AT+QENG?", timeout: 0)
+    }
+    #expect(try !channel.resync(timeout: 0.02))
+    #expect(try !channel.resync(timeout: 0.02))
+    #expect(transport.written == ["ATE0", "AT+QENG?", "AT+CMEE?"])
+
+    transport.inject("\r\nOK\r\n")
+    #expect(try channel.execute("AT+QTEMP").lines == ["+QTEMP: 50,45,45"])
+    #expect(transport.written == ["ATE0", "AT+QENG?", "AT+CMEE?", "AT+QTEMP"])
+}
+
+@Test func resyncProbeSurvivesReopeningTheInterface() throws {
+    let (channel, transport) = makeChannel(["AT+QENG?": [], "AT+CMEE?": []])
+    #expect(throws: ATError.timeout(command: "AT+QENG?")) {
+        try channel.execute("AT+QENG?", timeout: 0)
+    }
+    #expect(try !channel.resync(timeout: 0.02))
+    channel.close()
+    transport.inject("\r\n+CMEE: 1\r\n\r\nOK\r\n")
+    try channel.open()
+    #expect(transport.written == ["ATE0", "AT+QENG?", "AT+CMEE?", "ATE0"])
+}
+
+@Test func resyncUsesDifferentResultPrefixAfterCMEETimeout() throws {
+    let (channel, transport) = makeChannel([
+        "AT+CMEE?": [],
+        "AT+CSQ": ["\r\n+CSQ: 23,99\r\n\r\nOK\r\n"],
+    ])
+    #expect(throws: ATError.timeout(command: "AT+CMEE?")) {
+        try channel.execute("AT+CMEE?", timeout: 0)
+    }
+    transport.inject("\r\n+CMEE: 1\r\n\r\nOK\r\n")
+    #expect(try channel.resync())
+    #expect(transport.written == ["ATE0", "AT+CMEE?", "AT+CSQ"])
+}

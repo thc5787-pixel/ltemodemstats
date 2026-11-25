@@ -58,7 +58,7 @@ public final class ModemService {
     /// Sum of the billing cycle without today, so the per-second update only adds today.
     @ObservationIgnored private var cycleBase: (startDay: Int, today: String, totals: TrafficTotals)?
     @ObservationIgnored private var handoffObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var loanEnd: Task<Void, Never>?
+    @ObservationIgnored private var loanEnds: [UUID: Task<Void, Never>] = [:]
 
     public init(settings: AppSettings,
                 channel: ATChannel = ATChannel(),
@@ -97,7 +97,8 @@ public final class ModemService {
         timer = nil
         handoffObservers.forEach(DistributedNotificationCenter.default().removeObserver)
         handoffObservers = []
-        loanEnd?.cancel()
+        loanEnds.values.forEach { $0.cancel() }
+        loanEnds.removeAll()
         saveHistory()
         // Also stops an in-flight poll and keeps it from reopening the interface.
         reader.channel.shutdown()
@@ -118,29 +119,35 @@ public final class ModemService {
     private func observeHandoff() {
         let center = DistributedNotificationCenter.default()
         handoffObservers = [
-            center.addObserver(forName: ATHandoff.release, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.lendInterface() }
+            center.addObserver(forName: ATHandoff.release, object: nil, queue: .main) { [weak self] notice in
+                guard let object = notice.object as? String, let requestID = UUID(uuidString: object) else { return }
+                MainActor.assumeIsolated { self?.lendInterface(to: requestID) }
             },
-            center.addObserver(forName: ATHandoff.done, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.reclaimInterface() }
+            center.addObserver(forName: ATHandoff.done, object: nil, queue: .main) { [weak self] notice in
+                guard let object = notice.object as? String, let requestID = UUID(uuidString: object) else { return }
+                MainActor.assumeIsolated { self?.finishLoan(for: requestID) }
             },
         ]
     }
 
-    /// The CLI wants the AT interface: release it (an in-flight poll ends as `.busy`).
-    private func lendInterface() {
-        reader.channel.suspend()
-        loanEnd?.cancel()
-        loanEnd = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(ATHandoff.maxLoan))
-            guard !Task.isCancelled else { return }
-            self?.reclaimInterface()
+    /// Suspend as soon as a CLI requests the interface, including while it retries opening it.
+    func lendInterface(to requestID: UUID) {
+        guard loanEnds[requestID] == nil else { return }
+        if loanEnds.isEmpty { reader.channel.suspend() }
+        loanEnds[requestID] = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(ATHandoff.maxLoan))
+            } catch {
+                return
+            }
+            self?.finishLoan(for: requestID)
         }
     }
 
-    private func reclaimInterface() {
-        loanEnd?.cancel()
-        loanEnd = nil
+    func finishLoan(for requestID: UUID) {
+        guard let loanEnd = loanEnds.removeValue(forKey: requestID) else { return }
+        loanEnd.cancel()
+        guard loanEnds.isEmpty else { return }
         reader.channel.resume()
         // Reconnect on the next tick instead of after the reconnect interval.
         lastAttempt = nil
@@ -233,8 +240,8 @@ public final class ModemService {
         }
     }
 
-    private func finishPoll(_ outcome: Result<(ModemStatus, Set<ModemReader.Group>), ATError>,
-                            groups: Set<ModemReader.Group>, startedAt: Date) {
+    func finishPoll(_ outcome: Result<(ModemStatus, Set<ModemReader.Group>), ATError>,
+                    groups: Set<ModemReader.Group>, startedAt: Date) {
         atInFlight = false
         switch outcome {
         case let .success((newStatus, timedOut)):
@@ -244,12 +251,6 @@ public final class ModemService {
                 // Read once per connection, so "wait an interval" would mean never: retry later.
                 lastRun[.device] = nil
                 deviceRetryAt = startedAt.addingTimeInterval(30)
-            }
-            guard timedOut != groups else {
-                // Nothing answered. One such round is not a disconnect; three in a row is.
-                consecutiveTimeouts += 1
-                if consecutiveTimeouts >= 3 { disconnect(.unresponsive) }
-                return
             }
             var newStatus = newStatus
             for group in groups {
@@ -262,7 +263,13 @@ public final class ModemService {
                 // Old values of a group that keeps timing out would look live next to fresh ones.
                 if count >= Self.staleAfterTimeouts { ModemReader.clear(group, in: &newStatus) }
             }
-            status = newStatus
+            if status != newStatus { status = newStatus }
+            guard timedOut != groups else {
+                // Nothing answered. One such round is not a disconnect; three in a row is.
+                consecutiveTimeouts += 1
+                if consecutiveTimeouts >= 3 { disconnect(.unresponsive) }
+                return
+            }
             connection = .connected
             consecutiveTimeouts = 0
             lastUpdate = Date()

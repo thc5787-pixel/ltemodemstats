@@ -32,7 +32,10 @@ public final class ATChannel: @unchecked Sendable {
     private let lock = NSLock()
     /// Set after a timeout: the late reply may still arrive and must not be
     /// mistaken for the next command's result.
-    private var needsResync = false
+    private var timedOutCommand: String?
+    private var pendingProbe: (command: String, prefix: String)?
+    /// Complete lines of a probe response may arrive before its final status.
+    private var responseLines: [String] = []
     /// Received bytes not yet consumed: the rest of a chunk after a final result
     /// belongs to the next reply (during a resync, the probe's own reply).
     private var pending = Data()
@@ -43,7 +46,7 @@ public final class ATChannel: @unchecked Sendable {
 
     /// Sent after a timeout. Its reply carries a `+CMEE:` line, so it can't be confused
     /// with the late `OK`/`ERROR` of the command that timed out.
-    static let resyncProbe = "AT+CMEE?"
+    private static let resyncProbe = (command: "AT+CMEE?", prefix: "+CMEE:")
 
     public init(transport: ATTransport = USBATTransport()) {
         self.transport = transport
@@ -80,7 +83,11 @@ public final class ATChannel: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async { [self] in
             lock.withLock {
                 // `resume()` may already have run; then leave the interface open.
-                if isSuspended.withLock({ $0 }) { transport.close() }
+                if isSuspended.withLock({ $0 }) {
+                    transport.close()
+                    // The next owner may consume any outstanding reply.
+                    resetResponseState()
+                }
             }
         }
     }
@@ -96,7 +103,7 @@ public final class ATChannel: @unchecked Sendable {
             if !transport.isOpen {
                 try openLocked()
             }
-            if needsResync, try !resyncLocked() {
+            if timedOutCommand != nil, try !resyncLocked() {
                 // Still no reply: don't queue another command behind the stuck one.
                 throw ATError.timeout(command: command)
             }
@@ -111,7 +118,7 @@ public final class ATChannel: @unchecked Sendable {
     public func resync(timeout: TimeInterval = 2) throws -> Bool {
         try lock.withLock {
             try checkUsable()
-            guard needsResync, transport.isOpen else { return true }
+            guard timedOutCommand != nil, transport.isOpen else { return true }
             return try resyncLocked(timeout: timeout)
         }
     }
@@ -127,43 +134,71 @@ public final class ATChannel: @unchecked Sendable {
         }
     }
 
-    /// Sends `resyncProbe` and reads final results until one carries the probe's own
-    /// `+CMEE:` line. Everything before it (late replies of the timed-out command) is dropped.
+    /// Keeps one probe in flight until its result line and final status are consumed.
     private func resyncLocked(timeout: TimeInterval = 2) throws -> Bool {
-        try write(Self.resyncProbe)
+        let probe: (command: String, prefix: String)
+        if let pendingProbe {
+            probe = pendingProbe
+        } else {
+            // The CLI can send CMEE commands too. Use a different result prefix if one timed out.
+            probe = timedOutCommand.flatMap(Self.resultPrefix) == "+CMEE"
+                ? (command: "AT+CSQ", prefix: "+CSQ:") : Self.resyncProbe
+            try write(probe.command)
+            pendingProbe = probe
+        }
+
         let deadline = Date().addingTimeInterval(timeout)
-        while deadline.timeIntervalSinceNow > 0 {
-            guard let response = try readResponse(for: Self.resyncProbe, until: deadline) else { break }
-            if response.lines.contains(where: { $0.hasPrefix("+CMEE:") }) {
-                needsResync = false
-                try drainInput()
+        while let response = try readResponse(for: probe.command, until: deadline) {
+            if response.lines.contains(where: { $0.hasPrefix(probe.prefix) }) {
+                pendingProbe = nil
+                timedOutCommand = nil
                 return true
             }
         }
-        needsResync = true
         return false
     }
 
     private func openLocked() throws {
+        try checkUsable()
+        guard !transport.isOpen else { return }
         do {
             try transport.open()
         } catch ATTransportError.deviceNotFound {
+            resetResponseState()
             throw ATError.deviceNotFound
         } catch ATTransportError.busy {
             throw ATError.busy
         } catch {
             throw ATError.notConnected(error.localizedDescription)
         }
-        // A previous user of the interface may have left a late reply behind.
-        try drainInput()
+        // An outstanding probe must finish before initialization can write to the stream.
+        if pendingProbe != nil {
+            guard try resyncLocked() else {
+                transport.close()
+                throw ATError.timeout(command: "ATE0")
+            }
+        } else {
+            // A previous user of the interface may have left a late reply behind.
+            try drainInput()
+        }
         _ = try? executeLocked("ATE0", timeout: 2)
     }
 
     /// Maps a transport failure: if the modem is gone, say so rather than echo an I/O error.
     private func connectionError(_ error: Error) -> ATError {
         transport.close()
-        if !transport.isDevicePresent { return .deviceNotFound }
+        if !transport.isDevicePresent {
+            resetResponseState()
+            return .deviceNotFound
+        }
         return .notConnected(error.localizedDescription)
+    }
+
+    private func resetResponseState() {
+        pendingProbe = nil
+        timedOutCommand = nil
+        pending.removeAll()
+        responseLines.removeAll()
     }
 
     private func read(timeout: TimeInterval) throws -> Data? {
@@ -187,7 +222,8 @@ public final class ATChannel: @unchecked Sendable {
         if let response = try readResponse(for: command, until: Date().addingTimeInterval(timeout)) {
             return response
         }
-        needsResync = true
+        timedOutCommand = command
+        responseLines.removeAll()
         throw ATError.timeout(command: command)
     }
 
@@ -195,7 +231,6 @@ public final class ATChannel: @unchecked Sendable {
     /// Bytes after the final result stay unread for the next call.
     private func readResponse(for command: String, until deadline: Date) throws -> ATResponse? {
         let ownPrefix = Self.resultPrefix(of: command)
-        var lines: [String] = []
 
         while true {
             while let newline = pending.firstIndex(of: 0x0A) {
@@ -206,13 +241,15 @@ public final class ATChannel: @unchecked Sendable {
                 if line.isEmpty || line == command { continue }
 
                 if line == "OK" {
-                    return ATResponse(lines: lines, isOK: true, errorMessage: nil)
+                    defer { responseLines.removeAll() }
+                    return ATResponse(lines: responseLines, isOK: true, errorMessage: nil)
                 }
                 if line == "ERROR" || line.hasPrefix("+CME ERROR") || line.hasPrefix("+CMS ERROR") {
-                    return ATResponse(lines: lines, isOK: false, errorMessage: line)
+                    defer { responseLines.removeAll() }
+                    return ATResponse(lines: responseLines, isOK: false, errorMessage: line)
                 }
                 if Self.isUnsolicited(line, ownPrefix: ownPrefix) { continue }
-                lines.append(line)
+                responseLines.append(line)
             }
             guard Date() < deadline else { return nil }
             try checkUsable()
@@ -223,10 +260,10 @@ public final class ATChannel: @unchecked Sendable {
         }
     }
 
-    /// Discards stale bytes (late replies, unsolicited codes). Only after opening and after a
-    /// timeout: on a healthy line every reply is consumed by its own command.
+    /// Discards stale bytes left by a previous user of the interface.
     private func drainInput() throws {
         pending.removeAll()
+        responseLines.removeAll()
         for _ in 0 ..< 8 {
             guard try read(timeout: 0.03) != nil else { break }
         }

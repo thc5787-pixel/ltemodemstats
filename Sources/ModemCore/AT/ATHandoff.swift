@@ -2,7 +2,7 @@ import Foundation
 
 /// Lets the CLI borrow the AT interface from the running menu bar app, which otherwise
 /// holds it for as long as it runs. The CLI posts `release`; the app suspends its channel
-/// until `done` (or `maxLoan`, in case the CLI dies without saying so).
+/// until each request posts its own `done` or expires after `maxLoan`.
 public enum ATHandoff {
     static let release = Notification.Name("com.ltemodemstats.at.release")
     static let done = Notification.Name("com.ltemodemstats.at.done")
@@ -10,39 +10,40 @@ public enum ATHandoff {
     public static let maxLoan: TimeInterval = 60
 
     /// Opens `channel`. If another process holds the interface, asks the menu bar app to
-    /// release it and retries for up to `wait`. Call `finish()` when done if this returns true.
-    /// - Returns: whether the app was asked to release the interface.
+    /// releases it and retries for up to `wait`. Pass the returned request ID to `finish` after closing.
+    /// - Returns: the request ID, or nil if the interface was already available.
     @discardableResult
-    public static func open(_ channel: ATChannel, wait: TimeInterval = 4) throws -> Bool {
+    public static func open(_ channel: ATChannel, wait: TimeInterval = 4) throws -> UUID? {
         do {
             try channel.open()
-            return false
+            return nil
         } catch ATError.busy {}
 
-        post(release)
+        let requestID = UUID()
+        post(release, requestID: requestID)
         let deadline = Date().addingTimeInterval(wait)
         while true {
             Thread.sleep(forTimeInterval: 0.2)
             do {
                 try channel.open()
-                return true
+                return requestID
             } catch ATError.busy where Date() < deadline {
                 continue
             } catch {
                 // Give the interface back right away instead of after `maxLoan`.
-                post(done)
+                finish(requestID)
                 throw error
             }
         }
     }
 
     /// Tells the menu bar app it can take the interface back.
-    public static func finish() {
-        post(done)
+    public static func finish(_ requestID: UUID) {
+        post(done, requestID: requestID)
     }
 
-    private static func post(_ name: Notification.Name) {
+    private static func post(_ name: Notification.Name, requestID: UUID) {
         DistributedNotificationCenter.default()
-            .postNotificationName(name, object: nil, userInfo: nil, deliverImmediately: true)
+            .postNotificationName(name, object: requestID.uuidString, userInfo: nil, deliverImmediately: true)
     }
 }

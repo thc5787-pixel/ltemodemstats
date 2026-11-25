@@ -31,10 +31,10 @@ func printError(_ message: String) {
 /// The returned closure releases it (and hands it back to the app).
 func openChannel() throws -> (ATChannel, release: () -> Void) {
     let channel = ATChannel()
-    let borrowed = try ATHandoff.open(channel)
+    let requestID = try ATHandoff.open(channel)
     return (channel, {
         channel.close()
-        if borrowed { ATHandoff.finish() }
+        if let requestID { ATHandoff.finish(requestID) }
     })
 }
 
