@@ -20,6 +20,20 @@ import Testing
 }
 
 @MainActor
+@Test func legacyHandoffNotificationsWithoutRequestIDsStillSuspendAndResume() throws {
+    let (channel, _) = makeChannel(["AT": ["\r\nOK\r\n"]])
+    let service = ModemService(settings: AppSettings(), channel: channel)
+
+    let releaseID = try #require(ModemService.handoffRequestID(from: nil))
+    service.handleHandoffRelease(releaseID)
+    #expect(throws: ATError.busy) { try channel.execute("AT") }
+
+    let doneID = try #require(ModemService.handoffRequestID(from: nil))
+    service.handleHandoffDone(doneID)
+    #expect(try channel.execute("AT").isOK)
+}
+
+@MainActor
 @Test func fullTimeoutRoundsExpireTheRadioGroup() throws {
     let service = ModemService(settings: AppSettings(), channel: makeChannel().0)
     let now = Date()

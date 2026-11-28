@@ -118,7 +118,8 @@ public final class ATChannel: @unchecked Sendable {
     public func resync(timeout: TimeInterval = 2) throws -> Bool {
         try lock.withLock {
             try checkUsable()
-            guard timedOutCommand != nil, transport.isOpen else { return true }
+            guard timedOutCommand != nil else { return true }
+            guard transport.isOpen else { return false }
             return try resyncLocked(timeout: timeout)
         }
     }
@@ -148,13 +149,17 @@ public final class ATChannel: @unchecked Sendable {
         }
 
         let deadline = Date().addingTimeInterval(timeout)
+        var completedWithoutMarker = false
         while let response = try readResponse(for: probe.command, until: deadline) {
             if response.lines.contains(where: { $0.hasPrefix(probe.prefix) }) {
+                try drainInput()
                 pendingProbe = nil
                 timedOutCommand = nil
                 return true
             }
+            completedWithoutMarker = true
         }
+        if completedWithoutMarker { pendingProbe = nil }
         return false
     }
 
@@ -171,8 +176,8 @@ public final class ATChannel: @unchecked Sendable {
         } catch {
             throw ATError.notConnected(error.localizedDescription)
         }
-        // An outstanding probe must finish before initialization can write to the stream.
-        if pendingProbe != nil {
+        // Any timed-out command must be synchronized before initialization writes to the stream.
+        if timedOutCommand != nil {
             guard try resyncLocked() else {
                 transport.close()
                 throw ATError.timeout(command: "ATE0")

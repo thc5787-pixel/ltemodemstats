@@ -59,6 +59,7 @@ public final class ModemService {
     @ObservationIgnored private var cycleBase: (startDay: Int, today: String, totals: TrafficTotals)?
     @ObservationIgnored private var handoffObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var loanEnds: [UUID: Task<Void, Never>] = [:]
+    nonisolated private static let legacyLoanID = UUID()
 
     public init(settings: AppSettings,
                 channel: ATChannel = ATChannel(),
@@ -120,14 +121,28 @@ public final class ModemService {
         let center = DistributedNotificationCenter.default()
         handoffObservers = [
             center.addObserver(forName: ATHandoff.release, object: nil, queue: .main) { [weak self] notice in
-                guard let object = notice.object as? String, let requestID = UUID(uuidString: object) else { return }
-                MainActor.assumeIsolated { self?.lendInterface(to: requestID) }
+                guard let requestID = Self.handoffRequestID(from: notice.object) else { return }
+                MainActor.assumeIsolated { self?.handleHandoffRelease(requestID) }
             },
             center.addObserver(forName: ATHandoff.done, object: nil, queue: .main) { [weak self] notice in
-                guard let object = notice.object as? String, let requestID = UUID(uuidString: object) else { return }
-                MainActor.assumeIsolated { self?.finishLoan(for: requestID) }
+                guard let requestID = Self.handoffRequestID(from: notice.object) else { return }
+                MainActor.assumeIsolated { self?.handleHandoffDone(requestID) }
             },
         ]
+    }
+
+    func handleHandoffRelease(_ requestID: UUID) {
+        lendInterface(to: requestID)
+    }
+
+    func handleHandoffDone(_ requestID: UUID) {
+        finishLoan(for: requestID)
+    }
+
+    nonisolated static func handoffRequestID(from object: Any?) -> UUID? {
+        guard let object else { return legacyLoanID }
+        guard let value = object as? String else { return nil }
+        return UUID(uuidString: value)
     }
 
     /// Suspend as soon as a CLI requests the interface, including while it retries opening it.
