@@ -61,7 +61,6 @@ final class StatusItemController: NSObject {
 
         button.image = StatusIcon.image(bars: presentation.bars, active: presentation.active, tint: presentation.tint)
         button.attributedTitle = Self.title(presentation)
-        button.toolTip = presentation.tooltip
     }
 
     private static func title(_ presentation: MenuBarPresentation) -> NSAttributedString {
